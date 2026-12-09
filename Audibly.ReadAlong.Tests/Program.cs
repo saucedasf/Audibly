@@ -87,6 +87,20 @@ var retryOpen = seeking.BeginOpen(id, 2); seeking.Request(id, 2, 9);
 seeking.Reset(); var differentBookOpen = seeking.BeginOpen(Guid.NewGuid(), 2);
 Check(seeking.Complete(retryOpen) is null && seeking.Pending is null && !seeking.IsCurrent(thirdOpen), "book change or media failure drops previous pending seeks");
 Check(seeking.Complete(differentBookOpen) is null && seeking.Loaded == differentBookOpen, "opening another book does not inherit its predecessor's seek");
+var restoring = new ReadAlongSeekState();
+var resume = restoring.BeginOpen(id, 0, 3130.708);
+Check(!restoring.AcceptProgress(resume, 0), "opening-source zero cannot replace saved book progress");
+restoring.Complete(resume);
+Check(resume.ResumeSeconds == 3130.708 && restoring.ExpectedPositionSeconds == 3130.708, "resume timestamp is an immutable source-open snapshot");
+Check(!restoring.AcceptProgress(resume, 0) && !restoring.AcceptProgress(resume, 1.159), "startup positions stay blocked until the saved seek is reached");
+Check(restoring.AcceptProgress(resume, 3130.708) && restoring.ExpectedPositionSeconds is null, "saved progress is writable after the actual resume position arrives");
+Check(restoring.AcceptProgress(resume, 3131.2), "normal playback progress resumes after restoration");
+restoring.ExpectPosition(resume, 0);
+Check(!restoring.AcceptProgress(resume, 3131.2) && restoring.AcceptProgress(resume, 0), "intentional rewind to zero remains supported");
+var reopening = restoring.BeginOpen(id, 0, 3130.708); restoring.Request(id, 0, 4000);
+restoring.Complete(reopening);
+Check(!restoring.AcceptProgress(reopening, 3130.708) && restoring.AcceptProgress(reopening, 4000), "latest word click overrides saved resume while loading");
+Check(!restoring.AcceptProgress(resume, 0), "stale source-open events cannot persist progress after reopening");
 AlignmentMap Fixture() => new()
 {
     SchemaVersion = 1, AudiobookId = id, Status = "ready", Epub = new("book.epub", 1, "hash"),

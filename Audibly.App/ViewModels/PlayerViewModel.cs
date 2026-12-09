@@ -256,7 +256,12 @@ public class PlayerViewModel : BindableBase, IDisposable
     public TimeSpan CurrentPosition
     {
         get => MediaPlayer.PlaybackSession.Position;
-        set => MediaPlayer.PlaybackSession.Position = value > TimeSpan.Zero ? value : TimeSpan.Zero;
+        set
+        {
+            var target = value > TimeSpan.Zero ? value : TimeSpan.Zero;
+            if (_assignedSourceRequest is { } request) _readAlongSeeks.ExpectPosition(request, target.TotalSeconds);
+            MediaPlayer.PlaybackSession.Position = target;
+        }
     }
 
     /// <summary>
@@ -428,7 +433,7 @@ public class PlayerViewModel : BindableBase, IDisposable
         await _dispatcherQueue.EnqueueAsync(async () =>
         {
             NowPlaying = audiobook;
-            openRequest = _readAlongSeeks.BeginOpen(audiobook.Id, audiobook.CurrentSourceFileIndex);
+            openRequest = _readAlongSeeks.BeginOpen(audiobook.Id, audiobook.CurrentSourceFileIndex, Math.Max(0, audiobook.CurrentTimeMs / 1000.0));
 
             if (NowPlaying.DateLastPlayed == null)
             {
@@ -476,8 +481,8 @@ public class PlayerViewModel : BindableBase, IDisposable
             return;
         var openRequest = _readAlongSeeks.BeginOpen(book.Id, index);
 
-        book.CurrentTimeMs = 0;
         book.CurrentSourceFileIndex = index;
+        book.CurrentTimeMs = 0;
         book.CurrentChapterIndex = chapterIndex;
 
         await _dispatcherQueue.EnqueueAsync(() =>
@@ -529,6 +534,7 @@ public class PlayerViewModel : BindableBase, IDisposable
         var mediaSource = _assignedMediaSource;
         _dispatcherQueue.EnqueueAsync(async () =>
         {
+            LogPlaybackCheckpoint($"Media opened: source={request.Source}, resumeMs={request.ResumeSeconds * 1000:0}, state={sender.PlaybackSession.PlaybackState}, sourceMatches={ReferenceEquals(sender.Source, mediaSource)}");
             if (NowPlaying?.Id != request.Book || _readAlongSeeks.Opening != request ||
                 _assignedSourceRequest != request || !ReferenceEquals(sender.Source, mediaSource) ||
                 sender.PlaybackSession.PlaybackState == MediaPlaybackState.Opening) return;
@@ -549,13 +555,10 @@ public class PlayerViewModel : BindableBase, IDisposable
 
             ChapterDurationMs = (int)(NowPlaying.CurrentChapter.EndTime - NowPlaying.CurrentChapter.StartTime);
 
-            ChapterPositionMs =
-                NowPlaying.CurrentTimeMs > NowPlaying.CurrentChapter.StartTime
-                    ? (int)(NowPlaying.CurrentTimeMs - NowPlaying.CurrentChapter.StartTime)
-                    : 0;
-
-            CurrentPosition = TimeSpan.FromMilliseconds(NowPlaying.CurrentTimeMs);
-            if (requestedSeek is { } seek) CurrentPosition = TimeSpan.FromSeconds(seek.Seconds);
+            var resumeSeconds = requestedSeek?.Seconds ?? request.ResumeSeconds;
+            ChapterPositionMs = (int)Math.Max(0, resumeSeconds * 1000 - NowPlaying.CurrentChapter.StartTime);
+            CurrentPosition = TimeSpan.FromSeconds(resumeSeconds);
+            LogPlaybackCheckpoint($"Resume requested: source={request.Source}, targetMs={resumeSeconds * 1000:0}, actualMs={CurrentPosition.TotalMilliseconds:0}");
 
             MediaPlayer.PlaybackRate = PlaybackSpeed;
 
@@ -624,45 +627,43 @@ public class PlayerViewModel : BindableBase, IDisposable
 
     private async void PlaybackSession_PositionChanged(MediaPlaybackSession sender, object args)
     {
-        if (NowPlaying == null) return;
-
-        if (!NowPlaying.CurrentChapter.InRange(CurrentPosition.TotalMilliseconds))
+        if (_assignedSourceRequest is not { } request) return;
+        var source = _assignedMediaSource;
+        await _dispatcherQueue.EnqueueAsync(async () =>
         {
-            var newChapter = NowPlaying.Chapters.FirstOrDefault(c =>
-                c.ParentSourceFileIndex == NowPlaying.CurrentSourceFileIndex &&
-                c.InRange(CurrentPosition.TotalMilliseconds));
-
-            if (newChapter != null)
-                _ = _dispatcherQueue.EnqueueAsync(() =>
+            var book = NowPlaying;
+            if (book?.Id != request.Book || book.CurrentSourceFileIndex != request.Source ||
+                _assignedSourceRequest != request || !ReferenceEquals(MediaPlayer.Source, source) || IsUserSeeking) return;
+            // Read the current session position on the UI queue, not a stale
+            // loading event's value, and wait for the saved seek to take effect.
+            var position = sender.Position;
+            var expected = _readAlongSeeks.ExpectedPositionSeconds;
+            if (!_readAlongSeeks.AcceptProgress(request, position.TotalSeconds)) return;
+            if (expected is not null) LogPlaybackCheckpoint($"Seek confirmed: source={request.Source}, targetMs={expected.Value * 1000:0}, actualMs={position.TotalMilliseconds:0}");
+            if (!book.CurrentChapter.InRange(position.TotalMilliseconds))
+            {
+                var chapter = book.Chapters.FirstOrDefault(c => c.ParentSourceFileIndex == request.Source && c.InRange(position.TotalMilliseconds));
+                if (chapter is not null)
                 {
-                    NowPlaying.CurrentChapterIndex = ChapterComboSelectedIndex = newChapter.Index;
-                    NowPlaying.CurrentChapterTitle = newChapter.Title;
-                    ChapterDurationMs = (int)(NowPlaying.CurrentChapter.EndTime - NowPlaying.CurrentChapter.StartTime);
-                });
-        }
-
-        if (IsUserSeeking) return;
-
-        _ = _dispatcherQueue.EnqueueAsync(async () =>
-        {
-            ChapterPositionMs = (int)(CurrentPosition.TotalMilliseconds > NowPlaying.CurrentChapter.StartTime
-                ? CurrentPosition.TotalMilliseconds - NowPlaying.CurrentChapter.StartTime
-                : 0);
-            NowPlaying.CurrentTimeMs = (int)CurrentPosition.TotalMilliseconds;
-
-            // TODO: this is gross
-            // calculate/update progress
-            double tmp = 0;
-            if (NowPlaying.CurrentSourceFileIndex != 0)
-                for (var i = 0; i < NowPlaying.CurrentSourceFileIndex; i++)
-                    tmp += NowPlaying.SourcePaths[i].Duration;
-            tmp += CurrentPosition.TotalSeconds;
-            NowPlaying.Progress = Math.Ceiling(tmp / NowPlaying.Duration * 100);
-            NowPlaying.IsCompleted = NowPlaying.Progress >= 99.9;
+                    book.CurrentChapterIndex = chapter.Index;
+                    ChapterComboSelectedIndex = chapter.Index;
+                    book.CurrentChapterTitle = chapter.Title;
+                    ChapterDurationMs = (int)(chapter.EndTime - chapter.StartTime);
+                }
+            }
+            ChapterPositionMs = (int)Math.Max(0, position.TotalMilliseconds - book.CurrentChapter.StartTime);
+            book.CurrentTimeMs = (int)position.TotalMilliseconds;
+            var seconds = book.SourcePaths.Take(request.Source).Sum(s => (double)s.Duration) + position.TotalSeconds;
+            book.Progress = Math.Ceiling(seconds / book.Duration * 100);
+            book.IsCompleted = book.Progress >= 99.9;
+            await book.SaveAsync();
         });
-
-        await NowPlaying.SaveAsync();
     }
 
+    private static void LogPlaybackCheckpoint(string message)
+    {
+        try { App.ViewModel.LoggingService.Log(message); }
+        catch { /* Diagnostics must never prevent saving playback progress. */ }
+    }
     #endregion
 }

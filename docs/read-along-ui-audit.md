@@ -44,3 +44,11 @@ The review's cross-file seek race is covered by a source-open coordinator: loade
 The clean-checkout build workflow installs Node 24 and locked npm dependencies before MSBuild, runs the core regressions, allows unsigned validation when signing secrets are absent, and uses supported artifact upload actions. Publish output has an explicit directory and targets only the application. An isolated source export with no node_modules passed npm installation and an unsigned Release MSIX packaging build; these local checks do not imply a completed GitHub-hosted workflow run.
 
 Native visual appearance, touch/trackpad scroll feel and live UI interactions remain unverified through computer use, which the user has prohibited. The source/layout review and native build are complete; they do not substitute for visual interaction checks. Existing protected library storage and saved timing maps are preserved during replacement of the local app.
+
+## Resume-position regression — 9 December 2026
+
+Media-source loading can emit near-zero playback positions before the saved seek has taken effect. The old position handler could write those values into the book model and database before MediaOpened read the resume point. Saving data during shutdown did not protect against that startup overwrite.
+
+Each source-open request now captures an immutable resume timestamp. Progress updates are accepted only for the matching loaded source and after the expected saved/user seek is observed. Position processing, chapter changes and the subsequent save run in the same UI-dispatched operation against the captured book; queued work for an obsolete source is discarded. Switching files no longer clears the previous file's stored position. Deliberate rewinding, including seeking to zero, remains supported.
+
+Eight new regressions cover loading zeros, near-zero startup events, immutable saved seeks, successful restoration, normal progress, intentional rewind, latest-click precedence and stale open events. The suite passes 293 checks. Native checkpoints distinguish the requested seek from the actual position reported by the running player's PlaybackSession, without exposing this diagnostic detail in the reading UI. Personal recovery data and backups are not part of the repository.
